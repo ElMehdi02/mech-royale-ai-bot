@@ -11,9 +11,17 @@ from navigation import GridNavigator
 class Bot(V3Bot):
     name = 'Oval-Survivor-v4'
 
+    
+
     def __init__(self, hello):
         super().__init__(hello)
-        self.navigator = GridNavigator(self.blocked, step=12, max_expansions=650)
+        self.name = "Oval-Survivor-v4"
+
+        self.navigator = GridNavigator(
+        self.blocked,
+        step=12,
+        max_expansions=650
+                      )
         self.nav_path = []
         self.nav_goal = None
         self.nav_until = 0
@@ -50,4 +58,5 @@ class Bot(V3Bot):
         return super().choose_direction(p, (vx / r, vy / r), threats, zone, urgent, t, projectiles)
 
 
-mf.run(Bot)
+if __name__ == "__main__":
+    mf.run(Bot)

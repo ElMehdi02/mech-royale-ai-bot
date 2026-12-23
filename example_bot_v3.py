@@ -424,4 +424,6 @@ class Bot:
         return action
 
 
-mf.run(Bot)
+
+if __name__ == "__main__":
+    mf.run(Bot)
