@@ -1,4 +1,4 @@
-"""Oval Survivor v2: rule-based placement bot for mechfight/1.
+"""Oval Survivor v3: rule-based placement bot for mechfight/1.
 
 Python standard library only. No network, model weights, or disk writes.
 The checker verifies protocol/timing, NOT placement strength.
@@ -56,7 +56,7 @@ def intercept(relx, rely, vx, vy, speed):
 
 
 class Bot:
-    name = 'Oval-Survivor-v2'
+    name = 'Oval-Survivor-v3'
 
     def __init__(self, hello: mf.Hello):
         self.rng = random.Random(hello.get('seed', 0))
@@ -67,6 +67,10 @@ class Bot:
         self.stuck = 0
         self.escape_until = 0
         self.loot_id = None
+        self.prev_tick = -1
+        self.side_bias = 1 if self.rng.random() > .5 else -1
+        self.blocked_ticks = 0
+        self.last_target = None
         self.prisms = []
         self.cells = {}
         self.cell_size = 32
@@ -123,7 +127,32 @@ class Bot:
                         return True
         return False
 
-    def choose_direction(self, p, desired, threats, zone, urgent, t):
+    def projectile_danger(self, x, y, z, projectiles, horizon=0.85):
+        """Cheap closest-approach penalty. Projectiles are observed velocities, not predictions of bounce/cover."""
+        penalty = 0.0
+        for q in projectiles[:32]:
+            qpos = q.get('pos', (0, 0, 0))
+            vel = q.get('vel', (0, 0, 0))
+            rx, ry = x - qpos[0], y - qpos[1]
+            vx, vy = vel[0], vel[1]
+            speed2 = vx * vx + vy * vy
+            if speed2 < 4:
+                continue
+            tt = max(0.0, min(horizon, (rx*vx + ry*vy) / speed2))
+            # Ignore shots which already passed and are departing.
+            if tt <= 0.015:
+                continue
+            px = qpos[0] + vx*tt
+            py = qpos[1] + vy*tt
+            pz = qpos[2] + (vel[2] if len(vel)>2 else 0)*tt
+            sep = math.hypot(x-px, y-py)
+            dz = abs((z+4.5) - pz)
+            if dz < (9 if q.get('kind')=='mortar' else 6) and sep < 17:
+                weight = 16 if q.get('kind')=='mortar' else 7
+                penalty += weight * (1-sep/17) * (1-.5*tt/horizon)
+        return penalty
+
+    def choose_direction(self, p, desired, threats, zone, urgent, t, projectiles=()):
         x,y,z = p
         base = math.atan2(desired[1], desired[0]) if math.hypot(*desired) > .2 else self.phase + .015*t
         best = (-1e20, (math.cos(base), math.sin(base)))
@@ -133,10 +162,15 @@ class Bot:
             score = 3.2 * math.cos(off)
             if self.stuck > 5:
                 score += 2 * math.sin(a + self.phase)
-            for step, penalty in ((6, 13), (12, 10), (23, 4)):
+            for step, penalty in ((6, 17), (12, 14), (23, 7), (36, 3)):
                 px,py = x+u*step, y+v*step
                 if self.blocked(px, py, z):
                     score -= penalty
+            # The direction is cheaper if it avoids a linear projectile intersection.
+            score -= self.projectile_danger(x+u*9, y+v*9, z, projectiles)
+            # Favor a consistent side when skirting buildings instead of oscillating.
+            if self.stuck>3:
+                score += 2.4*self.side_bias*math.sin(off)
             # Predicted enemy proximity in roughly the next second.
             for enemy,d in threats[:6]:
                 ex,ey=enemy['pos'][:2]
@@ -148,6 +182,13 @@ class Bot:
             dc=math.hypot(x+u*20-c[0],y+v*20-c[1])
             if dc > r-12:
                 score -= (14 if urgent else 7)*min(2,(dc-r+12)/35+1)
+            # Steer ahead of future shrink when its start is close.
+            next_c=zone.get('next_center', c)
+            next_r=zone.get('next_radius', r)
+            if zone.get('shrink_start',t)-t<35:
+                nf=math.hypot(x+u*28-next_c[0], y+v*28-next_c[1])
+                if nf > max(5,next_r-14):
+                    score -= (8 if urgent else 3)*min(2, (nf-next_r+14)/30+1)
             if score > best[0]:
                 best=(score,(u,v))
         return best[1]
@@ -224,7 +265,23 @@ class Bot:
                 if bearing is not None:
                     fx-=7*math.cos(bearing);fy-=7*math.sin(bearing)
         if damaged:
-            self.escape_until=t+3.5
+            self.escape_until=max(self.escape_until,t+5.0)
+        # Dodge observable incoming projectiles (not just enemy aim).
+        # Sample tangential escapes from each nearby incoming path.
+        for shot in obs.get('projectiles',[])[:24]:
+            sp=shot.get('pos',[0,0,0]); sv=shot.get('vel',[0,0,0])
+            rx,ry=x-sp[0],y-sp[1]
+            speed2=sv[0]*sv[0]+sv[1]*sv[1]
+            if speed2<16:continue
+            tau=max(0,min(.9,(rx*sv[0]+ry*sv[1])/speed2))
+            if tau<.02:continue
+            cx,cy=sp[0]+tau*sv[0],sp[1]+tau*sv[1]
+            sep=math.hypot(x-cx,y-cy)
+            if sep<22 and abs(z+4.5-sp[2]-(sv[2] if len(sv)>2 else 0)*tau)<9:
+                ux,uy=unit(x-cx,y-cy)
+                scale=10*(1-sep/22)
+                fx+=ux*scale;fy+=uy*scale
+
 
         # Pursue resources only when safe and not late for the next zone.
         if not urgent and closest > (80 if hp < .75 else 55):
@@ -269,12 +326,15 @@ class Bot:
             else:
                 self.stuck=max(0,self.stuck-2)
         self.last_pos=pos[:]
-        sx,sy=self.choose_direction(pos,(fx,fy),enemies,zone,urgent,t)
+        sx,sy=self.choose_direction(pos,(fx,fy),enemies,zone,urgent,t,obs.get('projectiles',()))
         if self.stuck>9:
-            a=self.phase+ t*.17
+            # Deliberate consistent side-step, not a new random angle every tick.
+            a=math.atan2(fy,fx) + self.side_bias*1.35
             sx,sy=math.cos(a),math.sin(a)
+            if self.stuck>16 and tick%25==0:
+                self.side_bias *= -1
         action['move']=[sx,sy]
-        action['boost']=bool(energy>.25 and (urgent or (closest<50 and hp<.85) or (need_zone and imminent and nd>radius+25)))
+        action['boost']=bool(energy>.30 and (urgent or (closest<65 and hp<.85) or (need_zone and imminent and nd>radius+25) or (damaged and closest<100)))
         action['jump']=bool(me.get('grounded') and self.stuck>5 and tick%14==0)
         if self.stuck>8 and not me.get('grounded') and energy>.35:
             action['boost']=True
@@ -335,8 +395,9 @@ class Bot:
             elif laser:
                 charge=secondary.get('charge',0)
                 if d<min(250,secondary.get('stats',{}).get('range',280)) and not cover:
-                    # False releases the shot; keep holding if not yet lined up.
-                    action['fire'][1]=bool(charge<.60 or not aligned)
+                    # Holding charges; release when charged and aligned.
+                    # Avoid a near-full charge being held forever due to turn jitter.
+                    action['fire'][1]=bool(charge<.67 or (not aligned and charge<1.25))
                 else:
                     action['fire'][1]=False
             elif mortar and 35<d<175 and secondary.get('cooldown',0)<=.1:
